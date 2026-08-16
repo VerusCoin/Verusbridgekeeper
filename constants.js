@@ -101,6 +101,14 @@ module.exports = Object.freeze({
     // fork 3 heights
     TESTNET_ETH_GAS_REDUCTION_HEIGHT3: 10180885,
     ETH_GAS_REDUCTION_HEIGHT3: 24371856,
+    // The fork 2 and 3 gas price rules above are NOT ACTIVE. Both heights were future dated
+    // when they were written and have long since passed, but the notary network never
+    // upgraded and still produces proof roots under the pre fork rule. A node that
+    // activates them on its own rejects every proof root the network produces, and
+    // proposes a gas price that no other notary agrees with, because the gas price is
+    // serialized into the notarization itself. Set this to true only together with new
+    // heights that every notary operator has agreed and upgraded to.
+    ETH_GAS_REDUCTION_FORK23_ACTIVE: false,
     ETH_NOTARIZATION_DEFAULT_VERSION: 1,
     ETH_NOTARIZATION_DEFAULT_TYPE: 2,
     TESTNET_ETH_CONTRACT_START_HEIGHT: 6200348,

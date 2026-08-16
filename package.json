@@ -5,7 +5,7 @@
     "main": "index.js",
     "scripts": {
         "start": "node start.js -consolelog",
-        "test": "echo \"Error: no test specified\" && exit 1",
+        "test": "node --test \"test/**/*.test.js\"",
         "getcontracthash": "node utilities/upgrade.js -getcontracthash"
     },
     "author": "",
