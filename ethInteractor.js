@@ -1421,8 +1421,8 @@ async function isProviderSocketOnline() {
 exports.checkProvider = isProviderSocketOnline;
 
 exports.getInfo = async() => {
-    //getinfo is just tested to see that its not null therefore we can just return the version
-    //check that we can connect to Ethereum if not return null to kill the connection
+    //the daemon checks version and chainid and reads blocks for its notary record
+    //if the provider is offline an error result is returned, if there is no tip timestamp yet the result is null
     try {
         var d = new Date();
         var timenow = d.valueOf();
