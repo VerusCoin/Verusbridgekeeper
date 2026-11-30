@@ -32,7 +32,7 @@ module.exports = Object.freeze({
                             VRSCTEST:"000b090bec6c9ff28586eb7ed24e77562f0c4667",
                             VRSC: "52c7a71ed15802d33778235e7988d61339b84c45"
                         },
-    VERSION: "1.2.14",
+    VERSION: "1.3.0",
     NOTARY_COUNT: {
         VRSCTEST: 3,
         VRSC: 15
