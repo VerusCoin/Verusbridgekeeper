@@ -46,11 +46,19 @@ const readCompactInt = function (memory) {
         retval = chSize;
         memory.stream = temp.slice(1);
     } else if (chSize == 253) {
-        retval = temp.readUInt16LE(1, is);
+        retval = temp.readUInt16LE(1);
         memory.stream = temp.slice(3);
     } else if (chSize == 254) {
-        retval = temp.ser_readdata32(1, is);
-        memory.stream = temp.slice(4);
+        retval = temp.readUInt32LE(1);
+        memory.stream = temp.slice(5);
+    } else {
+        // 255: 64-bit size; anything this large cannot be a valid component length
+        const size = temp.readBigUInt64LE(1);
+        if (size > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new Error("readCompactInt: size too large");
+        }
+        retval = Number(size);
+        memory.stream = temp.slice(9);
     }
 
 
@@ -71,34 +79,67 @@ const readTranferdestination = function (memory) {
 
     temp = readtype(memory,"array", vecSize)
 
-    retVal.address = util.hexAddressToBase58(retVal.type, temp.retval)
+    const typeNoFlags = retVal.type & ~(FLAG_DEST_AUX | FLAG_DEST_GATEWAY | constants.FLAG_RESERVED1 | constants.FLAG_RESERVED2);
 
-    if (retVal.type & FLAG_DEST_GATEWAY == FLAG_DEST_GATEWAY)
+    switch (typeNoFlags)
+    {
+        case constants.DEST_PK:
+        case constants.DEST_RAW:
+        case constants.DEST_NESTEDTRANSFER:
+            retVal.address = temp.retval;
+            break;
+
+        case constants.DEST_FULLID:
+        case constants.DEST_REGISTERCURRENCY:
+            retVal.serializeddata = util.removeHexLeader(temp.retval);
+            break;
+
+        case constants.DEST_ETHNFT:
+            retVal.address = {
+                contract: "0x" + util.removeHexLeader(temp.retval).slice(0, 40),
+                tokenid: "0x" + util.removeHexLeader(temp.retval).slice(40)
+            };
+            break;
+
+        default:
+            retVal.address = util.hexAddressToBase58(typeNoFlags, temp.retval);
+    }
+
+    if ((retVal.type & FLAG_DEST_GATEWAY) == FLAG_DEST_GATEWAY)
     {
         temp = readtype(memory,"uint", 160)
 
         retVal.gateway = util.hexAddressToBase58(constants.I_ADDRESS_TYPE, temp.retval)
-        temp = readtype(memory,"uint", 160) // TODO: gateway code not uniobjected
+        temp = readtype(memory,"uint", 160)
+
+        // the gateway code is only reported when set, matching the daemon JSON
+        if (BigInt(temp.retval) !== 0n)
+        {
+            retVal.gatewaycode = util.hexAddressToBase58(constants.I_ADDRESS_TYPE, temp.retval);
+        }
 
         temp = readtype(memory,"uint", 64)
-        retVal.fees = temp.retVal;
+        retVal.fees = util.uint64ToVerusFloat(temp.retval);
     }
 
-    if (retVal.type & FLAG_DEST_AUX == FLAG_DEST_AUX)
+    if ((retVal.type & FLAG_DEST_AUX) == FLAG_DEST_AUX)
     {
         let auxdests = []
 
         temp = readCompactInt(memory);
-        let auxsize = temp.retVal;
+        let auxsize = temp.retval;
 
         
-        for (i= 0; i< auxsize; i++)
+        for (let i= 0; i< auxsize; i++)
         {
+            // each aux dest is a length-prefixed, serialized CTransferDestination
             temp = readCompactInt(memory);
-            let auxType = temp.retval;
+            let auxLength = temp.retval;
 
-            temp = readtype(memory,"uint", 160)
-            auxdests.push(util.hexAddressToBase58(auxType, temp.retval))
+            let auxMemory = { stream: memory.stream.slice(0, auxLength), output: {} };
+            memory.stream = memory.stream.slice(auxLength);
+
+            auxdests.push(readTranferdestination(auxMemory).retVal)
         }
         retVal.auxdests = auxdests;
     }

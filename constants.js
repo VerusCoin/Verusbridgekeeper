@@ -33,6 +33,10 @@ module.exports = Object.freeze({
                             VRSC: "52c7a71ed15802d33778235e7988d61339b84c45"
                         },
     VERSION: "1.2.14",
+    NOTARY_COUNT: {
+        VRSCTEST: 3,
+        VRSC: 15
+    },
     EMPTY_ADDRESS: "0x0000000000000000000000000000000000000000",
     CROSS_SYSTEM: 64,
     VERSION_NOTARIZATIONDATA_CURRENT : 1,
@@ -48,8 +52,23 @@ module.exports = Object.freeze({
     FLAG_CONTRACT_UPGRADE: 512,
     FLAG_FRACTIONAL : 1,
     FLAG_IMPORT_TO_SOURCE: 512,
-    DEST_FULLID : 5,
-    DEST_REGISTERCURRENCY : 6,
+    DEST_INVALID: 0,
+    DEST_PK: 1,
+    DEST_PKH: 2,
+    DEST_SH: 3,
+    DEST_ID: 4,
+    DEST_FULLID: 5,
+    DEST_REGISTERCURRENCY: 6,
+    DEST_QUANTUM: 7,
+    DEST_NESTEDTRANSFER: 8,
+    DEST_ETH: 9,
+    DEST_ETHNFT: 10,
+    DEST_RAW: 11,
+    LAST_VALID_TYPE_NO_FLAGS: 11,
+    FLAG_RESERVED1: 16,
+    FLAG_RESERVED2: 32,
+    FLAG_DEST_AUX: 64,
+    FLAG_DEST_GATEWAY: 128,
     UINT160_LENGTH: 20,
     CONTRACT_TYPE: {
         TokenManager: 0,
@@ -63,7 +82,8 @@ module.exports = Object.freeze({
         SubmitImports: 8,
         NotarizationSerializer: 9,
         UpgradeManager: 10,
-		LastIndex: 11
+        PendingImports: 11,
+        Imports: 12
     },
     IADDRESS: 102,
     RADDRESS: 60,
@@ -71,11 +91,12 @@ module.exports = Object.freeze({
     R_ADDRESS_TYPE: 2,
     I_ADDRESS_TYPE: 4,
     ETH_ADDRESS_TYPE: 9,
-    FLAG_DEST_AUX: 64,
     IAddressBaseConst: 102,
     RAddressBaseConst: 60,
     notarizationMaxGas: 1500000,
-    submitImportMaxGas: 5000000,
+    submitImportMaxGas: 16000000,
+    txGasCap: 16777216,          // EIP-7825 per-transaction gas cap
+    blockGasHeadroom: 1000000,
     globaltimedelta: 60000,
     TRANSFER_TYPE_ETH: 3,
     RESERVETORESERVE: 1024,
@@ -83,16 +104,13 @@ module.exports = Object.freeze({
         HASHPOS: 0,
         TXIDPOS: 64,
         NPOS: 136,
-        NPOS_VRSCTEST: 200,
         BYTES32SIZE: 64,
         HEX: 16,
         FLAGS: 68,
         VERSION: 1,
-        FORKLEN: 192,
-        FORKLEN_VRSCTEST: 256 
+        FORKLEN: 192
     },
     RESERVE_TO_RESERVE: 0x400,
-    CROSS_SYSTEM: 0x40,
     TESTNET_ETH_GAS_REDUCTION_HEIGHT: 7264000,
     ETH_GAS_REDUCTION_HEIGHT: 20798885,
     // fork 2 heights
@@ -101,9 +119,19 @@ module.exports = Object.freeze({
     // fork 3 heights
     TESTNET_ETH_GAS_REDUCTION_HEIGHT3: 10180885,
     ETH_GAS_REDUCTION_HEIGHT3: 24371856,
+    // fork 4: Bridge 2 relaunch. From this height the proof root gas price reported to the daemon is
+    // the gas read from the block * (NUMERATOR / DENOMINATOR), floored at BRIDGE2_RELAUNCH_MIN_GAS_SATS.
+    // Only affects the gasprice in proof roots (getProofRoot / checkProofRoot), not transaction fees.
+    // TODO: set real future heights and factor before release. Every notary must use the same values.
+    TESTNET_ETH_BRIDGE2_RELAUNCH_HEIGHT: 999999999,
+    ETH_BRIDGE2_RELAUNCH_HEIGHT: 26415096,
+    // x2.6 keeps the old contracts' fee/cost margin (15 notaries -> 8-vote approval quorum); see gas_usage.md
+    BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 260,
+    BRIDGE2_RELAUNCH_GAS_MULTIPLIER_DENOMINATOR: 100,
+    BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000, // 1.00000000 gwei floor, same as fork 3 (see gas_usage.md)
     ETH_NOTARIZATION_DEFAULT_VERSION: 1,
     ETH_NOTARIZATION_DEFAULT_TYPE: 2,
-    TESTNET_ETH_CONTRACT_START_HEIGHT: 6200348,
+    TESTNET_ETH_CONTRACT_START_HEIGHT: 0,
     ETH_CONTRACT_START_HEIGHT: 18272986
 
 });

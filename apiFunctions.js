@@ -10,18 +10,19 @@ exports.APIs = (api) => {
         'getnotarizationdata'           : "getNotarizationData",
         'getbestproofroot'              : "getBestProofRoot",
         'getlastimportfrom'             : "getLastImportFrom",
+        'getpendingqueuestate'          : "getPendingQueueState",
+        'getbridgestatus'               : "getBridgeStatus",
         'getclaimablefees'              : "getclaimablefees",
         'revokeidentity'                : "revokeidentity",
         'stop'                          : "stop",
+        'approveorrejectacceptedimport' : "approveOrRejectAcceptedImport",
     }
 
-    for ( var property in validCalls ) {
-
-        if(api == property) {
-            return validCalls[property];
-        }
+    // only an exact string match dispatches; ["submitimports"] would otherwise match through ==
+    if (typeof api !== 'string' || !Object.prototype.hasOwnProperty.call(validCalls, api)) {
+        return "invalid";
     }
 
-    return "invalid"
+    return validCalls[api];
 }
 

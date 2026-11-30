@@ -52,14 +52,10 @@ const addHexPrefix = (string) => {
 const uint64ToVerusFloat = (number) => {
    
     var input = BigInt(number);
-    var inter = (input / BigInt(100000000)) + '.';
-    var decimalp = "" + (input % BigInt(100000000));
-
-    if(input < 0)
-    {
-        inter = "-" + inter;
-        decimalp = decimalp.slice(1);
-    }
+    var negative = input < 0;
+    var magnitude = negative ? -input : input;
+    var inter = (negative ? "-" : "") + (magnitude / BigInt(100000000)) + '.';
+    var decimalp = "" + (magnitude % BigInt(100000000));
 
     while (decimalp.length < 8) {
         decimalp = "0" + decimalp;
@@ -81,61 +77,127 @@ const convertVerusAddressToEthAddress = (verusAddress) => {
     return "0x" + bitGoUTXO.address.fromBase58Check(verusAddress).hash.toString('hex');
 }
 
-const serializeCTransferDestination = (ctd) => {
+const DESTINATION_FLAG_MASK = constants.FLAG_DEST_AUX |
+    constants.FLAG_DEST_GATEWAY |
+    constants.FLAG_RESERVED1 |
+    constants.FLAG_RESERVED2;
 
-    let encodedOutput = Buffer.alloc(1);
-    encodedOutput.writeUInt8(ctd.type);
+const HASH160_HEX = /^(0x)?[0-9a-fA-F]{40}$/;
 
-    if (ctd.type == 0)
-        return encodedOutput;
+const decodeHexBytes = (value, fieldName, expectedLength) => {
+    if (typeof value !== 'string' || !/^(0x)?([0-9a-fA-F]{2})*$/.test(value)) {
+        throw new Error(`${fieldName} must be a hex string`);
+    }
+    const bytes = Buffer.from(removeHexLeader(value), 'hex');
+    if (expectedLength !== undefined && bytes.length !== expectedLength) {
+        throw new Error(`${fieldName} must be ${expectedLength} bytes`);
+    }
+    return bytes;
+};
 
-    let destination; 
+// Accepts a base58 R/I address, or the same 20 byte hash as hex (as returned by the ETH contracts).
+const decodeUint160 = (value, fieldName) => {
+    if (typeof value !== 'string' || !value.length) {
+        throw new Error(`${fieldName} must be an address string`);
+    }
+    if (HASH160_HEX.test(value)) {
+        return Buffer.from(removeHexLeader(value), 'hex');
+    }
+    return Buffer.from(bitGoUTXO.address.fromBase58Check(value).hash);
+};
 
-    if (parseInt(ctd.type & constants.R_ADDRESS_TYPE) == constants.R_ADDRESS_TYPE) {
-        destination = Buffer.from(bitGoUTXO.address.fromBase58Check(removeHexLeader(ctd.address), 160).hash , 'hex');
-    } else if (parseInt(ctd.type & constants.I_ADDRESS_TYPE) == constants.I_ADDRESS_TYPE) {
-        destination = Buffer.from(bitGoUTXO.address.fromBase58Check(removeHexLeader(ctd.address), 160).hash , 'hex');
-    } else if (parseInt(ctd.type & constants.ETH_ADDRESS_TYPE) == constants.ETH_ADDRESS_TYPE) { 
-        destination = Buffer.from(removeHexLeader(ctd.address),'hex');
+// Serializes exactly as the C++ CTransferDestination: type, destination vector, optional gateway
+// leg (gatewayID, gatewayCode, fees) and optional vector of serialized auxiliary destinations.
+const serializeDestination = (ctd, isAuxDest) => {
+
+    const type = ctd.type;
+    const address = ctd.address;
+
+    if (!Number.isInteger(type) || type < 0 || type > 255) {
+        throw new Error("Invalid destination type");
     }
 
-    encodedOutput = Buffer.concat([encodedOutput, writeCompactSize(destination.length), destination])
+    const typeByte = Buffer.from([type]);
 
-    if (parseInt(ctd.type & constants.FLAG_DEST_AUX) == constants.FLAG_DEST_AUX)
-    {
-        let mainVecLength = ctd.auxdests.length;
-  
-        let subLength = writeCompactSize(mainVecLength);
-  
-        let subvector = Buffer.from("");
-  
-        for (let i = 0; i < mainVecLength; i++)
-        {
-            let subType = Buffer.alloc(1);
-            subType.writeUInt8(ctd.auxdests[i].type);
-            let subDestination;
+    // DEST_INVALID: type byte and an empty destination vector
+    if (type === constants.DEST_INVALID) {
+        return Buffer.concat([typeByte, writeCompactSize(0)]);
+    }
 
-            if (parseInt(ctd.auxdests[i].type & constants.R_ADDRESS_TYPE) == constants.R_ADDRESS_TYPE) {
-                subDestination = Buffer.from(bitGoUTXO.address.fromBase58Check(removeHexLeader(ctd.auxdests[i].address), 160).hash , 'hex');
-            } else if (parseInt(ctd.auxdests[i].type & constants.I_ADDRESS_TYPE) == constants.I_ADDRESS_TYPE) {
-                subDestination = Buffer.from(bitGoUTXO.address.fromBase58Check(removeHexLeader(ctd.auxdests[i].address), 160).hash , 'hex');
-            } else if (parseInt(ctd.auxdests[i].type & constants.ETH_ADDRESS_TYPE) == constants.ETH_ADDRESS_TYPE) { 
-                subDestination = Buffer.from(removeHexLeader(ctd.auxdests[i].address),'hex');
-            }
-  
-            let arrayItem = Buffer.concat([subType, writeCompactSize(Buffer.byteLength(subDestination)), subDestination])
-            subvector = Buffer.concat([subvector, writeCompactSize(Buffer.byteLength(arrayItem)), arrayItem])
-  
+    const typeWithoutFlags = type & ~DESTINATION_FLAG_MASK;
+    let destination;
+
+    switch (typeWithoutFlags) {
+
+        case constants.DEST_PKH:
+        case constants.DEST_SH:
+        case constants.DEST_ID:
+        case constants.DEST_QUANTUM:
+            destination = decodeUint160(address, "Destination address");
+            break;
+
+        case constants.DEST_ETH:
+            destination = decodeHexBytes(address, "ETH destination address", 20);
+            break;
+
+        case constants.DEST_PK:
+            destination = decodeHexBytes(address, "Public key destination", 33);
+            break;
+
+        case constants.DEST_ETHNFT:
+            destination = Buffer.concat([
+                decodeHexBytes(ctd.address.contract, "NFT contract", 20),
+                decodeHexBytes(ctd.address.tokenid, "NFT token id", 32)
+            ]);
+            break;
+
+        case constants.DEST_FULLID:
+        case constants.DEST_REGISTERCURRENCY:
+            destination = decodeHexBytes(ctd.serializeddata !== undefined ? ctd.serializeddata : address, "Serialized destination data");
+            break;
+
+        case constants.DEST_RAW:
+            destination = decodeHexBytes(address, "Raw destination");
+            break;
+
+        case constants.DEST_NESTEDTRANSFER:
+            throw new Error("Nested transfers are not supported");
+        default:
+            throw new Error("Unsupported destination type");
+    }
+
+    let encodedOutput = Buffer.concat([typeByte, writeCompactSize(destination.length), destination]);
+
+    if ((type & constants.FLAG_DEST_GATEWAY) === constants.FLAG_DEST_GATEWAY) {
+
+        const gateway = ctd.gateway !== undefined ? ctd.gateway : ctd.gatewayid;
+        const gatewayID = decodeUint160(gateway, "Gateway");
+        const gatewayCode = ctd.gatewaycode ? decodeUint160(ctd.gatewaycode, "Gateway code") : Buffer.alloc(20);
+        const fees = writeUInt(convertToInt64(ctd.fees === undefined ? 0 : ctd.fees), 64);
+
+        encodedOutput = Buffer.concat([encodedOutput, gatewayID, gatewayCode, fees]);
+    }
+
+    if ((type & constants.FLAG_DEST_AUX) === constants.FLAG_DEST_AUX) {
+
+        if (isAuxDest) {
+            throw new Error("Nested auxiliary destinations are not supported");
         }
-  
-        encodedOutput = Buffer.concat([encodedOutput, subLength, subvector]);
-  
+
+        const auxDests = ctd.auxdests || [];
+        const entries = auxDests.map((auxDest) => {
+            const serializedAux = serializeDestination(auxDest, true);
+            return Buffer.concat([writeCompactSize(serializedAux.length), serializedAux]);
+        });
+        encodedOutput = Buffer.concat([encodedOutput, writeCompactSize(auxDests.length), ...entries]);
     }
-  
+
     return encodedOutput;
+};
 
-
-
+// NOTE: This function does not support nested transfers.
+function serializeCTransferDestination(ctd) {
+    return serializeDestination(ctd, false);
 }
 
 const serializeCCurrencyValueMapArray = (ccvm) => {
@@ -245,8 +307,24 @@ const convertToUint256 = (inputNumber) => {
 }
 
 const convertToInt64 = (inputNumber) => {
-    let bigNum = BigNumber(inputNumber).multipliedBy(100000000);
-    return bigNum.toFixed(0);
+    if (inputNumber === undefined || inputNumber === null || inputNumber === '') {
+        throw new Error('Financial value is required');
+    }
+
+    const decimalValue = new BigNumber(inputNumber);
+    if (!decimalValue.isFinite()) {
+        throw new Error('Financial value must be finite');
+    }
+
+    const atomicValue = decimalValue.multipliedBy(100000000);
+    if (!atomicValue.isInteger()) {
+        throw new Error('Financial value must have no more than 8 decimal places');
+    }
+    if (atomicValue.isLessThan('-9223372036854775808') || atomicValue.isGreaterThan('9223372036854775807')) {
+        throw new Error('Financial value exceeds int64 range');
+    }
+
+    return atomicValue.toFixed(0);
 }
 
 const addBytesIndicator = (input) => {
@@ -271,19 +349,31 @@ const increaseHexByAmount = (hex, amount) => {
 }
 
 const writeVarInt = (newNumber) => {
-    //   console.log(newNumber);
-    if (!newNumber) return Buffer.from('00', 'hex');
+    if ((typeof newNumber !== 'number' && typeof newNumber !== 'string' &&
+        typeof newNumber !== 'bigint' && !BigNumber.isBigNumber(newNumber)) || newNumber === '') {
+        throw new Error('VarInt value must be a non-negative integer');
+    }
+
+    let number = new BigNumber(newNumber);
+    if (!number.isFinite() || !number.isInteger() || number.isNegative()) {
+        throw new Error('VarInt value must be a non-negative integer');
+    }
+    if (number.isGreaterThan('18446744073709551615')) {
+        throw new Error('VarInt value exceeds uint64 range');
+    }
+    if (number.isZero()) return Buffer.from('00', 'hex');
 
     let tmp = [];
     let len = 0;
     // eslint-disable-next-line no-constant-condition
     while (true) {
-        tmp[len] = (newNumber & 0x7f) | (len ? 0x80 : 0x00);
-        if (newNumber <= 0x7f) break;
-        for (let i = 0; i < 7; i++)
-            newNumber = Math.floor(newNumber / 2); //java cant to bit shifts
-        newNumber = newNumber - 1;
+        tmp[len] = number.modulo(128).plus(len ? 128 : 0).toNumber();
+        if (number.isLessThanOrEqualTo(127)) break;
+        number = number.dividedToIntegerBy(128).minus(1);
         len++;
+        if (len >= 10) {
+            throw new Error('VarInt encoding exceeds 10 bytes');
+        }
     }
     //reverse the array return it as a buffer
     tmp = tmp.reverse();
@@ -323,7 +413,7 @@ const writeCompactSize = (newNumber) => {
     } else {
         outBuffer.writeUInt8(255);
         let secondBuffer = Buffer.alloc(8);
-        secondBuffer.writeUInt32LE(newNumber);
+        secondBuffer.writeBigUInt64LE(BigInt(newNumber));
         outBuffer = Buffer.concat([outBuffer, secondBuffer]);
     }
     return outBuffer;

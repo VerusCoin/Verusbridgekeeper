@@ -51,6 +51,7 @@ exports.RPCDefault = {
         rpcuser: rndDetails.user,
         rpcpassword: rndDetails.password,
         rpcport: 8000,
+        rpchost: "127.0.0.1",
         delegatorcontractaddress: "empty",
         privatekey: "empty",
         ethnode: "empty",
@@ -60,6 +61,7 @@ exports.RPCDefault = {
         rpcuser: rndDetails.user,
         rpcpassword: rndDetails.password,
         rpcport: 8002,
+        rpchost: "127.0.0.1",
         delegatorcontractaddress: "empty",
         privatekey: "empty",
         ethnode: "wss://rinkeby.infura.io/ws/v3/........",
@@ -76,5 +78,6 @@ exports.INIKeys = {
     privatekey: '',
     ethnode: '',
     rpcallowip: '',
-    nowitnesssubmissions: ''
+    nowitnesssubmissions: '',
+    submitimportmaxgas: ''
 };

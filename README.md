@@ -46,6 +46,11 @@ To set the wallet not to spend (but still enable revoke) please edit the above *
 ```ini
 nowitnesssubmissions=true
 ```
+To change the gas limit for import submissions and import votes (default 16000000), add the line below. The limit used is
+never above 16777216 (the per-transaction cap) or the latest block's gas limit less 1000000.
+```ini
+submitimportmaxgas=16000000
+```
 
 
 ### Running the bridgekeeper on the console:
@@ -183,8 +188,10 @@ node upgrade.js -recovermultisig [-testnet]
 ## To Create a contract upgrade hash
 
 ```shell
-node upgrade.js -getcontracthash -contracttype 0 -contractaddress 0xe20Aa3a102e4326B1D86683d493E854A792baB41 [-testnet]
+node upgrade.js -getcontracthash -contracttype 0 -contractaddress 0xe20Aa3a102e4326B1D86683d493E854A792baB41 [-testnet] [-salt 0xaae83c4ccbadca1ce6478b031bb4444ac0d375a56886a9d4a8dfe2116763dcbf]
 ```
+The command generates a fresh salt when `-salt` is omitted. Keep the printed salt with the proposal and use the same salt when executing the approved upgrade.
+
 NOTE: the upgraded contract MUST have a `initialize()` function in it as below to be able to upgrade.
 
 ```js
@@ -221,3 +228,17 @@ flags:
 -pk  (optional)     : 234...ab8ad8e99f   must be 64 characters and no 0x prefix
 -testnet (optional) : set this to use Sepolia testnet sends
 ```
+
+## Tests
+
+```shell
+npm test            # unit tests (node:test, no network): RPC routing, HTTP server, utils, deserializer
+npm run test:e2e    # every RPC endpoint against a fresh Ganache with the real contracts deployed
+```
+
+The e2e run needs the sibling `Verus-Ethereum-contracts` checkout (override with `E2E_CONTRACTS_DIR`) with `npm install` done and
+`truffle` on the PATH. It starts `ganache-cli -d` on port 8545 and deploys the contracts. It drives the keeper over HTTP
+as the Verus daemon does, sends ETH, DAI and MKR to the Delegator and checks `getexports`, and runs the pending-import
+voting, reject/halt and `revokeidentity` flows. To run against your own deployment set `E2E_DELEGATOR`, `E2E_ETHNODE` and
+`E2E_CONTRACTS_DIR` and run `node --test test/e2e/*.e2e.test.js` (the chain must be a fresh `ganache-cli -d`).
+`submitimports` and `submitacceptednotarization` need daemon-produced proofs and signatures, so only their refusal paths are covered.
