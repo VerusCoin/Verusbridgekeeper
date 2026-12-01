@@ -88,8 +88,8 @@ function armTimeout(task, timeoutMs) {
     });
 }
 
-function createQueuedTask(request, response) {
-    const task = { request, response, responseSent: false, timeoutId: null, timeout: null, postData: null, parseError: null };
+function createQueuedTask(request, response, session) {
+    const task = { request, response, session, responseSent: false, timeoutId: null, timeout: null, postData: null, parseError: null };
 
     try {
         task.postData = JSONbig.parse(request.post);
@@ -110,6 +110,13 @@ const queue = async.queue(async (task) => {
 
     await processData(task);
 }, 1); // set concurrency to 1 to process tasks one at a time
+
+// An HTTP client can disconnect while its task is still queued or checking the provider.
+function canDispatch(task) {
+    if (bridgeKeeperServer.listening && task.session === RPCDetails) return true;
+    sendResponse(task, 503, 'Service Unavailable', { result: { error: true, message: 'Bridgekeeper session ended' } });
+    return false;
+}
 
 const processData = async (task) => {
     const { request } = task;
@@ -132,10 +139,23 @@ const processData = async (task) => {
             }
 
             const interactorName = checkAPI.APIs(command);
-            // Recover a dead or wedged socket before every command, not only in the handlers that check it themselves.
-            if (interactorName !== "invalid" && interactorName !== "stop" && !(await ethInteractor.checkProvider())) {
-                sendResponse(task, 402, 'Error', { result: { error: true, message: "web3 provider is not connected" } });
+            if (!canDispatch(task)) return;
+            if (interactorName === "stop") {
+                // Finish this HTTP request before waiting for the listener to drain.
+                task.response.shouldKeepAlive = false;
+                sendResponse(task, 200, 'OK', { result: 'Bridgekeeper server stopping' });
+                exports.stop()
+                    .then(() => task.session.onRpcStop?.())
+                    .catch(error => pushLog('Bridgekeeper stop failed: ' + error.message));
                 return;
+            }
+            if (interactorName !== "invalid") {
+                const online = await ethInteractor.checkProvider();
+                if (!canDispatch(task)) return;
+                if (!online) {
+                    sendResponse(task, 402, 'Error', { result: { error: true, message: "web3 provider is not connected" } });
+                    return;
+                }
             }
 
             const interactorCall = ethInteractor[interactorName](postData.params);
@@ -183,15 +203,16 @@ const bridgeKeeperServer = http.createServer((request, response) => {
     ).toString();
 
     const ip = normalizeRemoteAddress(request.socket.remoteAddress);
+    const session = RPCDetails;
 
-    if (!safeEqual(userpass, RPCDetails.userpass) || ip != RPCDetails.ip) {
+    if (!session || !safeEqual(userpass, session.userpass) || ip != session.ip) {
         response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="nope"' });
         response.end('HTTP Error 401 Unauthorized: Access is denied');
         return;
     }
     if (request.method == 'POST') {
         processPost(request, response, function () {
-            const task = createQueuedTask(request, response);
+            const task = createQueuedTask(request, response, session);
             if (!request.post.trim()) {
                 sendResponse(task, 400, 'Bad Request', { result: { error: true, message: 'Request body is required' } });
                 return;
@@ -229,54 +250,74 @@ exports.status = async function () {
     return { serverrunning: status, logs: rollingBuffer };
 }
 
+// The library has one listener and one provider shared by all callers.
+let lifecycle = Promise.resolve();
+function runInOrder(operation) {
+    const result = lifecycle.then(operation);
+    lifecycle = result.catch(() => {});
+    return result;
+}
+
 /**
  * Starts bridgekeeper
- * @param {{ ticker: string, debug?: boolean, debugsubmit?: boolean, debugnotarization?: boolean, noimports?: boolean, checkhash?: boolean, runtimeSettings?: object }} config
+ * @param {{ embedded?: boolean, onRpcStop?: Function, ticker?: string, debug?: boolean, debugsubmit?: boolean, debugnotarization?: boolean, noimports?: boolean, checkhash?: boolean, runtimeSettings?: object }} config
  */
-exports.start = async function (config) {
+exports.start = (config = {}) => runInOrder(async () => {
+    const embedded = config.embedded === true;
+    if (bridgeKeeperServer.listening) {
+        if (RPCDetails.embedded !== embedded) throw new Error('Stop Bridgekeeper before changing its listener mode');
+        return true;
+    }
     const port = await ethInteractor.init(config);
-
+    const settings = ethInteractor.InteractorConfig;
+    const host = embedded ? '127.0.0.1' : settings._rpchost;
     RPCDetails = {
-        userpass: ethInteractor.InteractorConfig._userpass,
-        host: ethInteractor.InteractorConfig._rpchost,
-        ip: ethInteractor.InteractorConfig._rpcallowip
+        embedded,
+        userpass: settings._userpass,
+        ip: embedded ? '127.0.0.1' : settings._rpcallowip,
+        onRpcStop: config.onRpcStop
     };
-    log = ethInteractor.InteractorConfig._consolelog ? console.log : function () { };;
+    log = settings._consolelog ? console.log : function () {};
 
-    await new Promise((resolve, reject) => {
-        const onError = (error) => {
-            bridgeKeeperServer.removeListener('listening', onListening);
-            reject(error);
-        };
-        const onListening = () => {
-            bridgeKeeperServer.removeListener('error', onError);
-            resolve();
-        };
-
-        bridgeKeeperServer.once('error', onError);
-        bridgeKeeperServer.once('listening', onListening);
-        if (RPCDetails.host) {
-            bridgeKeeperServer.listen(port, RPCDetails.host);
-        } else {
-            bridgeKeeperServer.listen(port);
+    let onError, onListening;
+    try {
+        await new Promise((resolve, reject) => {
+            onError = reject;
+            onListening = resolve;
+            bridgeKeeperServer.once('error', onError);
+            bridgeKeeperServer.listen(Number(port), host, onListening);
+        });
+    } catch (error) {
+        RPCDetails = undefined;
+        try {
+            await ethInteractor.end();
+        } catch (cleanupError) {
+            pushLog('Bridgekeeper cleanup failed: ' + cleanupError.message);
         }
-    });
+        throw error;
+    } finally {
+        bridgeKeeperServer.removeListener('error', onError);
+        bridgeKeeperServer.removeListener('listening', onListening);
+    }
 
     console.log(`Bridgekeeper Started listening on port: ${port}`);
     pushLog(`Bridgekeeper Started listening on port: ${port}`);
     return true;
-}
+});
 
-exports.stop = function () {
+exports.stop = () => runInOrder(async () => {
+    if (!bridgeKeeperServer.listening) return true;
     try {
-        ethInteractor.end();
-        bridgeKeeperServer.close();
-        pushLog(new Date(Date.now()).toLocaleString() + ` - Bridgekeeper Stopped`);
-        return true;
-    } catch (error) {
-        return error;
+        await new Promise((resolve, reject) => {
+            bridgeKeeperServer.close(error => error ? reject(error) : resolve());
+        });
+    } finally {
+        RPCDetails = undefined;
+        await ethInteractor.end();
     }
-}
+    pushLog(new Date(Date.now()).toLocaleString() + ' - Bridgekeeper Stopped');
+    return true;
+});
 
 exports.set_conf = function (key, infuraLink, ethContract, chainName) {
     try {

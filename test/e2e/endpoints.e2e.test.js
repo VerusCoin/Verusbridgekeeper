@@ -122,6 +122,7 @@ test.before(async () => {
 
     port = await freePort();
     await server.start({
+        embedded: true,
         ticker: 'VRSCTEST',
         runtimeSettings: {
             ethnode: ETHNODE,
@@ -140,7 +141,7 @@ test.before(async () => {
 
 test.after(async () => {
     if (SKIP) return;
-    server.stop();
+    await server.stop();
     web3.currentProvider.disconnect && web3.currentProvider.disconnect();
     await sleep(200);
     process.exit(process.exitCode || 0);
@@ -444,10 +445,11 @@ test('revokeidentity revokes the keeper notary and the keeper reports it', async
     }
 });
 
-test('stop shuts the keeper down', async (t) => {
+test('stop shuts down the embedded keeper and leaves its host running', async (t) => {
     const exit = t.mock.method(process, 'exit', () => {});
     const reply = await result('stop');
     assert.match(String(reply), /stopping/);
-    await sleep(800);
-    assert.equal(exit.mock.callCount(), 1, 'the keeper exits after answering');
+    await server.stop();
+    assert.equal((await server.status()).serverrunning, 0);
+    assert.equal(exit.mock.callCount(), 0);
 });

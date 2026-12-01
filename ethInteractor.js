@@ -22,11 +22,12 @@ const {
     setCachedImport 
 } = require('./cache/apicalls')
 const notarization = require('./utilities/notarizationSerializer.js');
-let log = function(){};
-
+let log = function() {};
+let restoreConsoleLog;
 
 const enableLog = function() {
-    var old = console.log;
+    if (restoreConsoleLog) return;
+    const old = console.log;
     console.log("> Log Date Format DD/MM/YY HH:MM:SS - UTCString");
     console.log = function() {
         var n = new Date();
@@ -38,45 +39,52 @@ const enableLog = function() {
         old.apply(this, arguments);
     }
     log = console.log;
+    restoreConsoleLog = () => {
+        if (console.log === log) console.log = old;
+        log = function() {};
+        restoreConsoleLog = undefined;
+    };
 };
 
 // Dedicated GAS-cost log, kept separate from the regular witness log so it can
 // be tailed in its own tmux pane: one line per submitAcceptedNotarization,
 // submitImports or approveOrRejectAcceptedImport transaction that actually mines.
-const GAS_LOG_FILE = process.env.GAS_LOG_FILE || "/logs/gas-usage.log";
-
 function logGasUsage(message) {
+    const gasLogFile = process.env.GAS_LOG_FILE || (InteractorConfig.embedded ? undefined : "/logs/gas-usage.log");
     const line = "[" + new Date().toISOString() + "] " + message;
     console.log("[GAS] " + line);
+    if (!gasLogFile) return;
     try {
-        fs.appendFileSync(GAS_LOG_FILE, line + "\n");
+        fs.appendFileSync(gasLogFile, line + "\n");
     } catch (error) {
         // never let a logging failure take down a spend; the console line above still has it
-        console.log("logGasUsage: could not write " + GAS_LOG_FILE + ": " + errorMessage(error));
+        console.log("logGasUsage: could not write " + gasLogFile + ": " + errorMessage(error));
     }
 }
 
 class EthInteractorConfig {
     constructor() {}
 
-    init(ticker, debug, debugsubmit, debugnotarization, noimports, checkhash, userpass, rpchost, rpcallowip, nowitnesssubmissions) {
-        const selectedTicker = ticker ?? (process.argv.indexOf('-testnet') > -1 ? "VRSCTEST" : "VRSC");
+    init(ticker, debug, debugsubmit, debugnotarization, noimports, checkhash, userpass, rpchost, rpcallowip, nowitnesssubmissions, embedded = false) {
+        this.embedded = embedded === true;
+        const args = this.embedded ? [] : process.argv;
+        const selectedTicker = ticker ?? (args.includes('-testnet') ? "VRSCTEST" : "VRSC");
         if (selectedTicker !== "VRSC" && selectedTicker !== "VRSCTEST") {
             throw new Error(`Unsupported ticker: ${selectedTicker}`);
         }
         this._ticker = selectedTicker;
-        this._debug = debug ?? (process.argv.indexOf('-debug') > -1);
-        this._debugsubmit = debugsubmit ?? (process.argv.indexOf('-debugsubmit') > -1);
-        this._debugnotarization = debugnotarization ?? (process.argv.indexOf('-debugnotarization') > -1);
-        this._noimports = noimports ?? (process.argv.indexOf('-noimports') > -1);
-        this._checkhash = checkhash ?? (process.argv.indexOf('-checkhash') > -1);
-        this._consolelog = (process.argv.indexOf('-consolelog') > -1);
+        this._debug = debug ?? args.includes('-debug');
+        this._debugsubmit = debugsubmit ?? args.includes('-debugsubmit');
+        this._debugnotarization = debugnotarization ?? args.includes('-debugnotarization');
+        this._noimports = noimports ?? args.includes('-noimports');
+        this._checkhash = checkhash ?? args.includes('-checkhash');
+        this._consolelog = args.includes('-consolelog');
         this._nowitnesssubmit = nowitnesssubmissions;
         this._userpass = userpass;
         this._rpchost = rpchost;
         this._rpcallowip = rpcallowip;
 
-        if(this._consolelog) enableLog();
+        if (this._consolelog) enableLog();
     }
 
     get ticker() { return this._ticker }
@@ -409,6 +417,10 @@ async function setupConf() {
         throw new Error("Delegator contract address not set in configuration");
     }
 
+    if (typeof settings.rpcuser !== 'string' || !settings.rpcuser.trim() ||
+        typeof settings.rpcpassword !== 'string' || !settings.rpcpassword.trim()) {
+        throw new Error('BridgeKeeper requires a nonempty RPC username and password');
+    }
     InteractorConfig._userpass = `${settings.rpcuser}:${settings.rpcpassword}`;
 
     InteractorConfig._rpchost = settings.rpchost || "127.0.0.1";
@@ -663,9 +675,9 @@ async function getPendingImportsForDaemon() {
             outputs: buildPendingImportOutputs(pendingImport)
         };
 
-        pendingimports.push(new PendingImportRecord(
-            applyPendingImportOverride(recordFields, forceFor(pendingimports.length))
-        ));
+        const fields = InteractorConfig.embedded ? recordFields :
+            applyPendingImportOverride(recordFields, forceFor(pendingimports.length));
+        pendingimports.push(new PendingImportRecord(fields));
     }
 
     return pendingimports;
@@ -804,7 +816,7 @@ async function buildPendingImportState(importTxid, notaries, nowTs) {
 
 /**
  * Initializes the ETH interactor
- * @param {{ ticker: string, debug?: boolean, debugsubmit?: boolean, debugnotarization?: boolean, noimports?: boolean, checkhash?: boolean, runtimeSettings?: object }} config
+ * @param {{ ticker: string, debug?: boolean, debugsubmit?: boolean, debugnotarization?: boolean, noimports?: boolean, checkhash?: boolean, runtimeSettings?: object, embedded?: boolean }} config
  */
 exports.init = async (config = {}) => {
     settings = config.runtimeSettings ? { ...config.runtimeSettings } : undefined;
@@ -831,6 +843,7 @@ exports.init = async (config = {}) => {
             config.rpchost,
             config.rpcallowip,
             config.nowitnesssubmissions,
+            config.embedded,
         )
 
         const providerReady = await setupConf();
@@ -840,19 +853,28 @@ exports.init = async (config = {}) => {
         await validateNotaryCount();
         await resolveAndCacheNotaryContext();
 
-        initApiCache();
-        initBlockCache();
+        await Promise.all([initApiCache(), initBlockCache()]);
 
         eventListener(settings.delegatorcontractaddress);
 
         return settings.rpcport;
     } catch (error) {
-        await clearInitializationState();
+        try {
+            await clearInitializationState();
+        } catch (cleanupError) {
+            console.error('BridgeKeeper provider cleanup failed:', errorMessage(cleanupError));
+        }
         throw error;
     }
 };
 
 async function clearInitializationState() {
+    restoreConsoleLog?.();
+    // An in-flight connection check must not reopen a provider after shutdown.
+    settings = undefined;
+    if (restorationPromise) await restorationPromise;
+    lastRestorationAttempt = 0;
+    InteractorConfig._userpass = undefined;
     account = undefined;
     noaccount = true;
     delegatorContract = undefined;
@@ -866,31 +888,27 @@ async function clearInitializationState() {
 
     try {
         await disconnectProviderSocket();
-    } catch (error) {
-        log('web3 provider cleanup failed: ' + errorMessage(error));
+    } finally {
+        const wallet = web3?.eth.accounts.wallet;
+        provider = undefined;
+        web3 = undefined;
+        wallet?.clear();
     }
-
-    provider = undefined;
-    web3 = undefined;
 }
 
 async function disconnectProviderSocket() {
-  if (notarizationEvent) {
-        notarizationEvent.unsubscribe(function(){});
-    notarizationEvent = undefined;
-  }
-  if (blockEvent) {
-        blockEvent.unsubscribe(function(){});
-    blockEvent = undefined;
-  }
-  if(web3) {
-    web3.eth.clearSubscriptions();
-    await web3.eth.currentProvider.disconnect();
-    log("web3 provider disconnect");
-  }
+    try {
+        notarizationEvent?.unsubscribe(function() {});
+        blockEvent?.unsubscribe(function() {});
+        web3?.eth.clearSubscriptions();
+    } finally {
+        notarizationEvent = undefined;
+        blockEvent = undefined;
+        await provider?.disconnect();
+    }
 }
 
-exports.end = disconnectProviderSocket;
+exports.end = clearInitializationState;
 
 // for unit tests
 exports._internal = { guardSubscription, isValidBlockHeader, readPendingImportState };
@@ -939,7 +957,7 @@ function isValidBlockHeader(blockHeader) {
         typeof blockHeader.hash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(blockHeader.hash) && blockHeader.timestamp != null;
 }
 
-async function eventListener(notarizerAddress) {
+function eventListener(notarizerAddress) {
 
     // Log filter only: eth_subscribe/eth_getLogs accept just fromBlock, toBlock, address,
     // topics, blockHash. Strict clients (anvil, reth) reject unknown keys, which would
@@ -1397,8 +1415,8 @@ const timeoutCheck = (prom, time) => Promise.race([
 async function isProviderSocketOnline() {
   let online = false;
   
-  // First check if web3 exists
-  if (!web3) {
+  const activeSettings = settings;
+  if (!activeSettings || !web3) {
     log('web3 is not initialized');
     return false;
   }
@@ -1410,6 +1428,7 @@ async function isProviderSocketOnline() {
         log('web3 isListening check failed: ' + errorMessage(e, 'timeout'));
   }
   
+  if (activeSettings !== settings) return false;
   if (!online) {
     // attempt to restore/re-connect
     online = await restoreProviderSocket();
@@ -2464,11 +2483,11 @@ exports.approveOrRejectAcceptedImport = async(params) => {
         return { result: { error: true } };
     }
 
-    if (voteSpendBlocked()) {
+    if (!InteractorConfig.embedded && voteSpendBlocked()) {
         log("************** approveOrRejectAcceptedImport: -forcependingimport set without -forceapproveorreject, not spending ********************");
         return { result: { error: true, message: "Vote blocked: -forcependingimport without -forceapproveorreject" } };
     }
- 
+
     try {
         const normalized = normalizeBytes32(params && params[0]);
         if (!normalized) {
@@ -2949,13 +2968,7 @@ exports.revokeidentity = async() => {
 
 exports.stop = async() => {
     console.log("Stopping bridgekeeper via RPC...");
-    await disconnectProviderSocket();
-
-    setTimeout(() => {
-        console.log("Shutting down bridgekeeper server...");
-        process.exit(0);
-    }, 500);
-
+    await exports.end();
     return { "result": `Bridgekeeper server stopping` };
 }
 
