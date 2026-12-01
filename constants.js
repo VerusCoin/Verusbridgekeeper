@@ -125,8 +125,9 @@ module.exports = Object.freeze({
     // TODO: set real future heights and factor before release. Every notary must use the same values.
     TESTNET_ETH_BRIDGE2_RELAUNCH_HEIGHT: 999999999,
     ETH_BRIDGE2_RELAUNCH_HEIGHT: 26415096,
-    // x2.6 keeps the old contracts' fee/cost margin (15 notaries -> 8-vote approval quorum); see gas_usage.md
-    BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 260,
+    // x3.6: the fee alone covers a 1-transfer export's notary gas (4,086,662) + 20%, paired with the contracts'
+    // GAS_BASE_COST_FOR_NOTARYS = 3,900,000 so the notary pool keeps that fee; see gas_usage.md section 5
+    BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 360,
     BRIDGE2_RELAUNCH_GAS_MULTIPLIER_DENOMINATOR: 100,
     BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000, // 1.00000000 gwei floor, same as fork 3 (see gas_usage.md)
     ETH_NOTARIZATION_DEFAULT_VERSION: 1,
