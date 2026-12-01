@@ -122,39 +122,89 @@ F_new = F_old × (new 1-transfer cost / old 1-transfer cost)
 
 With the warm submitImports base (1,474,829), the ratio is 2.073 and F is 2.487, so 2.6 covers both cases.
 
+**Superseded by section 5:** this factor matched the old margin on the *total* fee, but the notaries only get part of it.
+
 **If you want the 1.47× margin you thought the old ×2 gave** (2,800,000 / 1,901,854 = 1.472):
 `F = 1.472 × 4,086,662 / 1,400,000 = 4.30` at the consensus minimum, or `3.91` with the CLI's +10%.
 
-**Minimum gas price: kept at 1 gwei** (`BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000`). The floor is applied after the multiplier, so the reported price is `max(gas read × 2.6, 1 gwei)`. The ×2.6 already keeps the 0.89 margin at any gas price, and a floor can only add to it. So choosing the floor is a policy decision about how much extra users pay when gas is cheap.
+## 5. Why 2.6 is not enough: the notaries get only part of the fee
 
-At today's mainnet price of about 0.1 gwei (a sample old-contract submitImports used 1,108,209 gas at 0.100046853 gwei), the reported gas is 0.1 × 2.6 = 0.26 gwei. That is below the floor, so the floor sets the fee:
+The 2.6 above keeps the margin of the *total* fee. The notaries, who pay for every call (notarizations, `submitImports`, approvals), only get the notary pool's share. `calulateGasFees` / `setClaimableFees` (`Imports.sol`) split the fee `T` as:
+
+```
+N = 1.4 × (G_release + GAS_BASE_COST_FOR_NOTARYS + refunds × 20,000) × (basefee + MAX_TIP)
+
+if T ≤ 1.0625·N :  notary pool = T
+else            :  notary pool = N + (T − N)/3      proposer 1/3, exporter 1/6, VERUS_USAGE_CONTRACT 1/6 of (T − N)
+```
+
+`G_release` is the gas used inside `executePendingImport`, about 226,000 for 1 transfer (final vote + release 412,032 minus a plain vote 185,900).
+
+With the old `GAS_BASE_COST_FOR_NOTARYS = 1,100,000` (sized for the old contracts), `N ≈ 1,856,400 × (b + 1 gwei)`. At high gas the pool tends to `T/3 + 2N/3`. Covering the 1-transfer cost plus 20% (4,086,662 × 1.2 = 4,903,994 gas) would then need:
+
+```
+F × 1,400,000 / 3 + (2/3) × 1,856,400 ≥ 4,903,994   →   F ≥ 7.86
+```
+
+That is more than three times what users pay at 2.6.
+
+### Fix: size N to the real notary cost, and set F so the fee covers it
+
+`GAS_BASE_COST_FOR_NOTARYS` should cover the notaries' gas outside the release (`G_release` is already measured):
+
+| Notary gas outside `executePendingImport`, 1 transfer | Gas |
+|---|---|
+| 2 notarizations | 753,502 |
+| submitImports (cold) | 1,619,828 |
+| 8 approval votes (vote part only) | 8 × 185,900 = 1,487,200 |
+| **Total** | **3,860,530 → 3,900,000** |
+
+Then `N = 1.4 × (226,000 + 3,900,000) × (b + 1 gwei) ≈ 5,776,400 × (b + 1 gwei)`, which is more than the cost plus 20% at any gas price. The pool now gets at least `min(T, N)`:
+
+- When `T > 1.0625·N`, the pool gets `T/3 + 2N/3 ≥ N`, so the cost is covered.
+- When `T ≤ 1.0625·N`, the pool gets all of `T`. So `T` itself must cover the cost plus 20%:
+
+```
+F × 1,400,000 ≥ 4,086,662 × 1.2 = 4,903,994   →   F ≥ 3.503   →   F = 3.6 (NUMERATOR 360, DENOMINATOR 100)
+```
+
+This uses the consensus minimum (1×). The CLI's +10% adds to the margin.
+
+For a 1-transfer export at F = 3.6, `T = 5,040,000·b < 1.0625·N`, so the notary pool receives the whole fee. The proposer, exporter and `VERUS_USAGE_CONTRACT` are only paid when an export's fees exceed `1.0625·N`. That happens in multi-transfer exports, because the fee grows by 1,400,000 × F per transfer and `N` grows only by the release gas. Example, 2 transfers: `T ≈ 10.08M·b`, `N ≈ 5.9M·(b+1)`, split applies, pool ≈ 7.3M·b against a cost × 1.2 of about 5.2M·b.
+
+**Minimum gas price: kept at 1 gwei** (`BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000`). The floor is applied after the multiplier, so the reported price is `max(gas read × 3.6, 1 gwei)`. Choosing the floor is a policy decision about how much extra users pay when gas is cheap.
+
+At today's mainnet price of about 0.1 gwei, the reported gas is 0.1 × 3.6 = 0.36 gwei. That is below the floor, so the floor sets the fee. Because `MAX_TIP` adds a fixed 1 gwei to `N`, the notary pool gets the whole fee at these prices.
 
 | Floor | User pays per transfer (ETH ≈ $2,420) | Margin over a 1-transfer export at 0.1 gwei | Floor applies when gas is below |
 |---|---|---|---|
-| 0.5 gwei | 0.0007 ETH (~$1.69) | 1.7× | 0.19 gwei |
-| **1 gwei (chosen, same as fork 3)** | **0.0014 ETH (~$3.39)** | **3.4×** | **0.38 gwei** |
-| 2.2 gwei (old floor × 2.6 / 1.2) | 0.00308 ETH (~$7.45) | 7.5× | 0.85 gwei |
+| 0.5 gwei | 0.0007 ETH (~$1.69) | 1.7× | 0.14 gwei |
+| **1 gwei (chosen, same as fork 3)** | **0.0014 ETH (~$3.39)** | **3.4×** | **0.28 gwei** |
+| 3 gwei (old floor × 3.6 / 1.2) | 0.0042 ETH (~$10.16) | 10.3× | 0.83 gwei |
 
-At 0.1 gwei the real cost is about $0.99 for a 1-transfer export, and about $0.11 per transfer in a 40-transfer export. The break-even floor for 1 transfer is 4,086,662 × 0.1 / 1,400,000 = 0.29 gwei.
+At 0.1 gwei the real cost is about $0.99 for a 1-transfer export. From 0.28 gwei up, the ×3.6 factor sets the price.
 
-A 1 gwei floor:
-- leaves user fees unchanged from today when gas is low;
-- keeps a 1-transfer export above break-even up to 0.34 gwei;
-- covers a gas spike of more than 3× between paying the fee and the release, which is at least 1 hour later because of `IMPORT_RELEASE_COOLDOWN`.
+## 6. Values set
 
-From 0.38 gwei up, the ×2.6 factor sets the price.
-
-## 5. Values set in constants.js
+`Verusbridgekeeper/constants.js`:
 
 ```js
-BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 260,
-BRIDGE2_RELAUNCH_GAS_MULTIPLIER_DENOMINATOR: 100,   // ×2.6 = same margin as the old contracts
+BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 360,
+BRIDGE2_RELAUNCH_GAS_MULTIPLIER_DENOMINATOR: 100,   // ×3.6 = 1-transfer notary cost + 20%
 BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000,           // 1.00000000 gwei floor (same as fork 3)
 ```
 
-`ETH_BRIDGE2_RELAUNCH_HEIGHT` and `TESTNET_ETH_BRIDGE2_RELAUNCH_HEIGHT` are still placeholders (999999999). Every notary must run identical values, because `checkProofRoot` requires an exact gas-price match from this height on.
+`Verus-Ethereum-contracts/contracts/Libraries/VerusConstants.sol`:
 
-## 6. Open items
+```solidity
+uint256 constant GAS_BASE_COST_FOR_NOTARYS = 3900000;   // was 1,100,000 (old contracts)
+```
+
+The two values go together. With the old 1,100,000 in the contract, ×3.6 leaves the notary pool short at high gas (it would need ×7.86).
+
+`ETH_BRIDGE2_RELAUNCH_HEIGHT` and `TESTNET_ETH_BRIDGE2_RELAUNCH_HEIGHT` are still placeholders. Every notary must run identical values, because `checkProofRoot` requires an exact gas-price match from this height on.
+
+## 7. Open items
 
 - The cost of a middle approval vote, and all approval costs for more than 1 transfer, are estimates. Measuring the approvals for the 6- and 14-transfer imports would confirm the 40-transfer figures.
 - The submitImports cost per extra transfer varies by 8.7% between samples (210k vs 193k). The conservative figure was used.
