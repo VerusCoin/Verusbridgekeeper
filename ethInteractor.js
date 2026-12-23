@@ -2153,7 +2153,11 @@ async function checkProofRoot({height, stateroot, blockhash, power, gasprice, ve
     }
     else if (check4 || check3)
     {
-        checkPassed = (util.uint64ToVerusFloat(gasToCheckInSats) == latestproofroot.gasprice);
+        const acceptedGas = constants.ACCEPTED_PROOF_ROOT_GAS_SATS;
+        const heightKey = `${height}`;
+        checkPassed = (util.uint64ToVerusFloat(gasToCheckInSats) == latestproofroot.gasprice) ||
+                      (InteractorConfig.ticker === "VRSC" && Object.prototype.hasOwnProperty.call(acceptedGas, heightKey) &&
+                       BigInt(acceptedGas[heightKey]) === gasToCheckInSats);
     }
     else if (check2)
     {
