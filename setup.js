@@ -79,5 +79,6 @@ exports.INIKeys = {
     ethnode: '',
     rpcallowip: '',
     nowitnesssubmissions: '',
-    submitimportmaxgas: ''
+    submitimportmaxgas: '',
+    pollhead: ''
 };

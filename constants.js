@@ -32,7 +32,7 @@ module.exports = Object.freeze({
                             VRSCTEST:"000b090bec6c9ff28586eb7ed24e77562f0c4667",
                             VRSC: "52c7a71ed15802d33778235e7988d61339b84c45"
                         },
-    VERSION: "1.2.14",
+    VERSION: "1.3.0",
     NOTARY_COUNT: {
         VRSCTEST: 3,
         VRSC: 15
@@ -125,10 +125,16 @@ module.exports = Object.freeze({
     // TODO: set real future heights and factor before release. Every notary must use the same values.
     TESTNET_ETH_BRIDGE2_RELAUNCH_HEIGHT: 999999999,
     ETH_BRIDGE2_RELAUNCH_HEIGHT: 26415096,
-    // x2.6 keeps the old contracts' fee/cost margin (15 notaries -> 8-vote approval quorum); see gas_usage.md
-    BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 260,
+    // x3.6: the fee alone covers a 1-transfer export's notary gas (4,086,662) + 20%, paired with the contracts'
+    // GAS_BASE_COST_FOR_NOTARYS = 3,900,000 so the notary pool keeps that fee; see gas_usage.md section 5
+    BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 360,
     BRIDGE2_RELAUNCH_GAS_MULTIPLIER_DENOMINATOR: 100,
     BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000, // 1.00000000 gwei floor, same as fork 3 (see gas_usage.md)
+
+    // Two proof roots in notarizations waiting on VRSC carry a gas price from an earlier relaunch factor. Each is accepted
+    // with exactly that gas price, in satoshis. No other height and no other gas price at these heights is affected.
+    ACCEPTED_PROOF_ROOT_GAS_SATS: { "26550115": "746773051", "26689435": "1115905338" },
+
     ETH_NOTARIZATION_DEFAULT_VERSION: 1,
     ETH_NOTARIZATION_DEFAULT_TYPE: 2,
     TESTNET_ETH_CONTRACT_START_HEIGHT: 0,

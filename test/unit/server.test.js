@@ -30,6 +30,8 @@ const calls = [];
 const behaviours = {};
 let port;
 let providerOnline = true;
+let notifyStopped;
+const stopped = new Promise(resolve => { notifyStopped = resolve; });
 
 const { freePort, post: rawPost } = require('../helpers/rpc.js');
 const post = (body, options) => rawPost(port, `${USER}:${PASS}`, body, options);
@@ -56,7 +58,6 @@ test.before(async () => {
         };
     }
     ethInteractor.invalid = async () => { calls.push({ fn: 'invalid' }); return { result: { error: true, message: 'Unrecognized API call' } }; };
-    ethInteractor.stop = async () => { calls.push({ fn: 'stop' }); return { result: 'Bridgekeeper server stopping' }; };
     ethInteractor.web3status = async () => true;
     ethInteractor.checkProvider = async () => providerOnline;
     ethInteractor.end = async () => {};
@@ -64,10 +65,10 @@ test.before(async () => {
     Object.assign(ethInteractor.InteractorConfig, {
         _userpass: `${USER}:${PASS}`, _rpchost: '127.0.0.1', _rpcallowip: '127.0.0.1', _consolelog: false,
     });
-    await server.start({ ticker: 'VRSCTEST' });
+    await server.start({ ticker: 'VRSCTEST', onRpcStop: notifyStopped });
 });
 
-test.after(() => { server.stop(); });
+test.after(() => server.stop());
 test.beforeEach(() => { calls.length = 0; for (const k of Object.keys(behaviours)) delete behaviours[k]; });
 
 test('rejects missing and wrong credentials with 401', async () => {
@@ -117,12 +118,6 @@ for (const [method, fn] of Object.entries(METHODS)) {
         assert.deepEqual(reply.body, { result: { error: true, message: 'exploded' } });
     });
 }
-
-test('stop is dispatched', async () => {
-    const reply = await post({ method: 'stop', params: [] });
-    assert.equal(reply.status, 200);
-    assert.deepEqual(calls.map(c => c.fn), ['stop']);
-});
 
 test('an unknown method reaches the interactor as "invalid" and is a 402', async () => {
     for (const method of ['nosuchmethod', 'releasependingimport', 'submitacceptedimportvote']) {
@@ -193,4 +188,12 @@ test('server.status reports a websocket fault when the provider is down', async 
     } finally {
         ethInteractor.web3status = original;
     }
+});
+
+test('RPC stop notifies the CLI after the listener and provider close', { timeout: 5000 }, async () => {
+    const reply = await post({ method: 'stop', params: [] });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(reply.body, { result: 'Bridgekeeper server stopping' });
+    await stopped;
+    assert.equal((await server.status()).serverrunning, 0);
 });

@@ -37,7 +37,7 @@ if (!/^wss?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(GANACHE.ethnode)) {
 // ─── Start server ─────────────────────────────────────────────────────────────
 const server = require('./index');
 
-server.start({ ticker: 'VRSCTEST', runtimeSettings: GANACHE })
+server.start({ ticker: 'VRSCTEST', runtimeSettings: GANACHE, onRpcStop: () => process.exit(0) })
     .then(() => {
         console.log('[ganache-start] Bridgekeeper running against local Ganache (VRSCTEST / Chain 1337)');
     })

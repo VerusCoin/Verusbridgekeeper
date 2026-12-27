@@ -51,6 +51,11 @@ never above 16777216 (the per-transaction cap) or the latest block's gas limit l
 ```ini
 submitimportmaxgas=16000000
 ```
+To read new blocks with a timed block fetch in place of the new block subscription, add the line below. Some providers
+charge more for subscription messages than for requests.
+```ini
+pollhead=true
+```
 
 
 ### Running the bridgekeeper on the console:
@@ -89,6 +94,20 @@ curl -u userXXX:passXXX --data-binary '{"jsonrpc":"1.0","id":"curltext","method"
 
 curl -u userXXX:passXXX --data-binary '{"jsonrpc":"1.0","id":"curltext","method":"getcurrency","params":["iCtawpxUiCc2sEupt7Z4u8SDAncGZpgSKm"]}' -H 'content-type:text/plain;' http://127.0.0.1:8002
 ```
+
+## Using BridgeKeeper in a desktop application
+
+Pass `embedded: true` to select the network and settings from the application. In this mode the RPC listener accepts local IPv4 connections on `127.0.0.1`, and the keeper ignores command-line flags belonging to the host process. The RPC username and password must both be set.
+
+```js
+const keeper = require('verus_bridgekeeper');
+
+async function startBridge() {
+    await keeper.start({ embedded: true, ticker: 'VRSC' });
+}
+```
+
+By default the keeper reads the selected network's vETH configuration file. Supply `runtimeSettings` to use an in-memory configuration instead. An authenticated `stop` RPC shuts down the keeper within the host application. Call `await keeper.stop()` to wait for listener and provider cleanup before restarting. The standalone launchers exit after an RPC stop.
 
 ## Optional: logrotate with PM2
 As root user, create a file called /etc/logrotate.d/verusd-rpc with these contents:

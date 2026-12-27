@@ -1,6 +1,6 @@
 {
     "name": "verus_bridgekeeper",
-    "version": "1.0.7",
+    "version": "1.0.8",
     "description": "Verus Bridgekeeper",
     "main": "index.js",
     "scripts": {

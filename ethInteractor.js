@@ -16,17 +16,17 @@ const {
     getCachedApi, 
     clearCachedApis, 
     clearCachedBlocks,
-    getCachedBlock, 
-    setCachedBlock, 
     getCachedImport, 
     setCachedImport 
 } = require('./cache/apicalls')
 const notarization = require('./utilities/notarizationSerializer.js');
-let log = function(){};
-
+const { createChainView, nextHeadPollDelay } = require('./chainView.js');
+let log = function() {};
+let restoreConsoleLog;
 
 const enableLog = function() {
-    var old = console.log;
+    if (restoreConsoleLog) return;
+    const old = console.log;
     console.log("> Log Date Format DD/MM/YY HH:MM:SS - UTCString");
     console.log = function() {
         var n = new Date();
@@ -38,45 +38,52 @@ const enableLog = function() {
         old.apply(this, arguments);
     }
     log = console.log;
+    restoreConsoleLog = () => {
+        if (console.log === log) console.log = old;
+        log = function() {};
+        restoreConsoleLog = undefined;
+    };
 };
 
 // Dedicated GAS-cost log, kept separate from the regular witness log so it can
 // be tailed in its own tmux pane: one line per submitAcceptedNotarization,
 // submitImports or approveOrRejectAcceptedImport transaction that actually mines.
-const GAS_LOG_FILE = process.env.GAS_LOG_FILE || "/logs/gas-usage.log";
-
 function logGasUsage(message) {
+    const gasLogFile = process.env.GAS_LOG_FILE || (InteractorConfig.embedded ? undefined : "/logs/gas-usage.log");
     const line = "[" + new Date().toISOString() + "] " + message;
     console.log("[GAS] " + line);
+    if (!gasLogFile) return;
     try {
-        fs.appendFileSync(GAS_LOG_FILE, line + "\n");
+        fs.appendFileSync(gasLogFile, line + "\n");
     } catch (error) {
         // never let a logging failure take down a spend; the console line above still has it
-        console.log("logGasUsage: could not write " + GAS_LOG_FILE + ": " + errorMessage(error));
+        console.log("logGasUsage: could not write " + gasLogFile + ": " + errorMessage(error));
     }
 }
 
 class EthInteractorConfig {
     constructor() {}
 
-    init(ticker, debug, debugsubmit, debugnotarization, noimports, checkhash, userpass, rpchost, rpcallowip, nowitnesssubmissions) {
-        const selectedTicker = ticker ?? (process.argv.indexOf('-testnet') > -1 ? "VRSCTEST" : "VRSC");
+    init(ticker, debug, debugsubmit, debugnotarization, noimports, checkhash, userpass, rpchost, rpcallowip, nowitnesssubmissions, embedded = false) {
+        this.embedded = embedded === true;
+        const args = this.embedded ? [] : process.argv;
+        const selectedTicker = ticker ?? (args.includes('-testnet') ? "VRSCTEST" : "VRSC");
         if (selectedTicker !== "VRSC" && selectedTicker !== "VRSCTEST") {
             throw new Error(`Unsupported ticker: ${selectedTicker}`);
         }
         this._ticker = selectedTicker;
-        this._debug = debug ?? (process.argv.indexOf('-debug') > -1);
-        this._debugsubmit = debugsubmit ?? (process.argv.indexOf('-debugsubmit') > -1);
-        this._debugnotarization = debugnotarization ?? (process.argv.indexOf('-debugnotarization') > -1);
-        this._noimports = noimports ?? (process.argv.indexOf('-noimports') > -1);
-        this._checkhash = checkhash ?? (process.argv.indexOf('-checkhash') > -1);
-        this._consolelog = (process.argv.indexOf('-consolelog') > -1);
+        this._debug = debug ?? args.includes('-debug');
+        this._debugsubmit = debugsubmit ?? args.includes('-debugsubmit');
+        this._debugnotarization = debugnotarization ?? args.includes('-debugnotarization');
+        this._noimports = noimports ?? args.includes('-noimports');
+        this._checkhash = checkhash ?? args.includes('-checkhash');
+        this._consolelog = args.includes('-consolelog');
         this._nowitnesssubmit = nowitnesssubmissions;
         this._userpass = userpass;
         this._rpchost = rpchost;
         this._rpcallowip = rpcallowip;
 
-        if(this._consolelog) enableLog();
+        if (this._consolelog) enableLog();
     }
 
     get ticker() { return this._ticker }
@@ -170,7 +177,25 @@ let cachedNotaryIndex = null;
 let cachedNotaryIAddress = null;
 let lastblocknumber = null;
 let lasttimestamp = null
-let lastblockhash = null;
+const PROVIDER_ALIVE_MS = 15000;
+const NOTARY_CONTEXT_MAX_AGE_MS = 600000;
+const NOTARY_LIST_MAX_AGE_MS = 3600000;
+const MAX_EXPORT_RESULTS = 8;
+const BLOCK_READ_TIMEOUT_MS = 5000;
+let providerAliveAt = 0;
+let notaryIAddresses = null;
+let notaryContextResolved = null;
+let headPollTimer = null;
+const exportResults = new Map();
+const chainView = createChainView({
+    getBlock: (height) => timeoutCheck(web3.eth.getBlock(height), BLOCK_READ_TIMEOUT_MS),
+    onHead: (block) => {
+        lastblocknumber = block.number;
+        lasttimestamp = block.timestamp;
+        log("New block received", block.number);
+    },
+    onBreak: () => Promise.all([clearApiResults(), clearCachedBlocks()])
+});
 let notarizationEvent = undefined;
 let blockEvent = undefined;
 let webSocketFault = false;
@@ -409,6 +434,10 @@ async function setupConf() {
         throw new Error("Delegator contract address not set in configuration");
     }
 
+    if (typeof settings.rpcuser !== 'string' || !settings.rpcuser.trim() ||
+        typeof settings.rpcpassword !== 'string' || !settings.rpcpassword.trim()) {
+        throw new Error('BridgeKeeper requires a nonempty RPC username and password');
+    }
     InteractorConfig._userpass = `${settings.rpcuser}:${settings.rpcpassword}`;
 
     InteractorConfig._rpchost = settings.rpchost || "127.0.0.1";
@@ -423,8 +452,9 @@ async function setupConf() {
 
     // create new provider connection    
     provider = new Web3.providers.WebsocketProvider(settings.ethnode, web3Options);
-    provider.on('error', () => { log('web3 provider socket error'); });
-    provider.on('end', () => { log('web3 provider socket end'); });
+    providerAliveAt = 0;
+    provider.on('error', () => { providerAliveAt = 0; log('web3 provider socket error'); });
+    provider.on('end', () => { providerAliveAt = 0; log('web3 provider socket end'); });
 
         if (web3 === undefined) {
       web3 = new Web3(provider);
@@ -508,7 +538,7 @@ function computeRejectVoteKey(importTxid) {
     );
 }
 
-async function resolveAndCacheNotaryContext() {
+async function resolveAndCacheNotaryContext(maxAgeMs = 0) {
     if (!account || !account.address) {
         cachedNotaryIndex = null;
         cachedNotaryIAddress = null;
@@ -516,12 +546,24 @@ async function resolveAndCacheNotaryContext() {
     }
 
     const myMain = account.address.toLowerCase();
+    const resolved = notaryContextResolved;
+    const sinceResolved = resolved ? Date.now() - resolved.at : -1;
+    if (resolved && resolved.main === myMain && resolved.contract === delegatorContract &&
+        sinceResolved >= 0 && sinceResolved < maxAgeMs) {
+        return;
+    }
+
     const discoveredNotaries = await getNotaryIAddresses();
+    const scanOrder = discoveredNotaries.map((_iAddress, index) => index);
+    if (cachedNotaryIndex != null && cachedNotaryIndex < scanOrder.length) {
+        scanOrder.splice(cachedNotaryIndex, 1);
+        scanOrder.unshift(cachedNotaryIndex);
+    }
 
     let foundIndex = null;
     let foundIAddress = null;
 
-    for (let i = 0; i < discoveredNotaries.length; i++) {
+    for (const i of scanOrder) {
         const iAddress = discoveredNotaries[i];
         const mapping = await delegatorContract.methods.notaryAddressMapping(iAddress).call();
         const main = (mapping.main || mapping[0] || '').toLowerCase();
@@ -535,6 +577,7 @@ async function resolveAndCacheNotaryContext() {
 
     cachedNotaryIndex = foundIndex;
     cachedNotaryIAddress = foundIAddress;
+    notaryContextResolved = { main: myMain, contract: delegatorContract, at: Date.now() };
 }
 
 // The record is abi.encode(PendingImport): an offset word, then the tuple head, where state is the 14th field (exporters
@@ -663,9 +706,9 @@ async function getPendingImportsForDaemon() {
             outputs: buildPendingImportOutputs(pendingImport)
         };
 
-        pendingimports.push(new PendingImportRecord(
-            applyPendingImportOverride(recordFields, forceFor(pendingimports.length))
-        ));
+        const fields = InteractorConfig.embedded ? recordFields :
+            applyPendingImportOverride(recordFields, forceFor(pendingimports.length));
+        pendingimports.push(new PendingImportRecord(fields));
     }
 
     return pendingimports;
@@ -714,13 +757,21 @@ async function validateNotaryCount() {
 }
 
 async function getNotaryIAddresses() {
+    const contract = delegatorContract;
+    const known = notaryIAddresses;
+    const sinceRead = known ? Date.now() - known.at : -1;
+    if (known && known.contract === contract && sinceRead >= 0 && sinceRead < NOTARY_LIST_MAX_AGE_MS) {
+        return known.list;
+    }
+
     const notaryCount = constants.NOTARY_COUNT[InteractorConfig.ticker];
     const iAddresses = [];
 
     for (let i = 0; i < notaryCount; i++) {
-        iAddresses.push(await delegatorContract.methods.notaries(i).call());
+        iAddresses.push(await contract.methods.notaries(i).call());
     }
 
+    notaryIAddresses = { contract, list: iAddresses, at: Date.now() };
     return iAddresses;
 }
 
@@ -804,7 +855,7 @@ async function buildPendingImportState(importTxid, notaries, nowTs) {
 
 /**
  * Initializes the ETH interactor
- * @param {{ ticker: string, debug?: boolean, debugsubmit?: boolean, debugnotarization?: boolean, noimports?: boolean, checkhash?: boolean, runtimeSettings?: object }} config
+ * @param {{ ticker: string, debug?: boolean, debugsubmit?: boolean, debugnotarization?: boolean, noimports?: boolean, checkhash?: boolean, runtimeSettings?: object, embedded?: boolean }} config
  */
 exports.init = async (config = {}) => {
     settings = config.runtimeSettings ? { ...config.runtimeSettings } : undefined;
@@ -812,7 +863,10 @@ exports.init = async (config = {}) => {
     cachedNotaryIAddress = null;
     lastblocknumber = null;
     lasttimestamp = null;
-    lastblockhash = null;
+    providerAliveAt = 0;
+    notaryContextResolved = null;
+    exportResults.clear();
+    chainView.reset();
     inFlightImports.clear();
     inFlightNotarizations.clear();
     inFlightVotes.clear();
@@ -831,6 +885,7 @@ exports.init = async (config = {}) => {
             config.rpchost,
             config.rpcallowip,
             config.nowitnesssubmissions,
+            config.embedded,
         )
 
         const providerReady = await setupConf();
@@ -840,24 +895,35 @@ exports.init = async (config = {}) => {
         await validateNotaryCount();
         await resolveAndCacheNotaryContext();
 
-        initApiCache();
-        initBlockCache();
+        await Promise.all([initApiCache(), initBlockCache()]);
 
         eventListener(settings.delegatorcontractaddress);
 
         return settings.rpcport;
     } catch (error) {
-        await clearInitializationState();
+        try {
+            await clearInitializationState();
+        } catch (cleanupError) {
+            console.error('BridgeKeeper provider cleanup failed:', errorMessage(cleanupError));
+        }
         throw error;
     }
 };
 
 async function clearInitializationState() {
+    restoreConsoleLog?.();
+    // An in-flight connection check must not reopen a provider after shutdown.
+    settings = undefined;
+    if (restorationPromise) await restorationPromise;
+    lastRestorationAttempt = 0;
+    InteractorConfig._userpass = undefined;
     account = undefined;
     noaccount = true;
     delegatorContract = undefined;
     cachedNotaryIndex = null;
     cachedNotaryIAddress = null;
+    notaryContextResolved = null;
+    providerAliveAt = 0;
     inFlightImports.clear();
     inFlightNotarizations.clear();
     inFlightVotes.clear();
@@ -866,34 +932,46 @@ async function clearInitializationState() {
 
     try {
         await disconnectProviderSocket();
-    } catch (error) {
-        log('web3 provider cleanup failed: ' + errorMessage(error));
+    } finally {
+        const wallet = web3?.eth.accounts.wallet;
+        provider = undefined;
+        web3 = undefined;
+        wallet?.clear();
     }
-
-    provider = undefined;
-    web3 = undefined;
 }
 
 async function disconnectProviderSocket() {
-  if (notarizationEvent) {
-        notarizationEvent.unsubscribe(function(){});
-    notarizationEvent = undefined;
-  }
-  if (blockEvent) {
-        blockEvent.unsubscribe(function(){});
-    blockEvent = undefined;
-  }
-  if(web3) {
-    web3.eth.clearSubscriptions();
-    await web3.eth.currentProvider.disconnect();
-    log("web3 provider disconnect");
-  }
+    clearTimeout(headPollTimer);
+    headPollTimer = null;
+    try {
+        notarizationEvent?.unsubscribe(function() {});
+        blockEvent?.unsubscribe(function() {});
+        web3?.eth.clearSubscriptions();
+    } finally {
+        notarizationEvent = undefined;
+        blockEvent = undefined;
+        await provider?.disconnect();
+    }
 }
 
-exports.end = disconnectProviderSocket;
+exports.end = clearInitializationState;
 
 // for unit tests
-exports._internal = { guardSubscription, isValidBlockHeader, readPendingImportState };
+function setStateForTest(state) {
+    ({ web3 = web3, provider = provider, settings = settings, delegatorContract = delegatorContract, account = account } = state);
+    lastblocknumber = null;
+    lasttimestamp = null;
+    cachedNotaryIndex = null;
+    cachedNotaryIAddress = null;
+    notaryIAddresses = null;
+    notaryContextResolved = null;
+    providerAliveAt = 0;
+    exportResults.clear();
+    chainView.reset();
+}
+exports._internal = { guardSubscription, isValidBlockHeader, readPendingImportState, setStateForTest, chainView,
+    resolveAndCacheNotaryContext, pollHead, NOTARY_CONTEXT_MAX_AGE_MS,
+    getNotaryContext: () => ({ index: cachedNotaryIndex, iAddress: cachedNotaryIAddress }) };
 
 exports.web3status = async () => {
     let websocketOk = false;
@@ -939,7 +1017,7 @@ function isValidBlockHeader(blockHeader) {
         typeof blockHeader.hash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(blockHeader.hash) && blockHeader.timestamp != null;
 }
 
-async function eventListener(notarizerAddress) {
+function eventListener(notarizerAddress) {
 
     // Log filter only: eth_subscribe/eth_getLogs accept just fromBlock, toBlock, address,
     // topics, blockHash. Strict clients (anvil, reth) reject unknown keys, which would
@@ -957,41 +1035,64 @@ async function eventListener(notarizerAddress) {
           else console.log("notarizationEvent", error);
       }).on("data", function() {
           log('***** EVENT: New Notarization, Clearing the cache(data)*********');
-          clearCachedApis();
+          clearApiResults();
           setCachedApi(null, 'lastgetNotarizationDatatime');
           // await setCachedApi(log?.blockNumber, 'lastNotarizationHeight');
       }).on("changed", function() {
           log('***** EVENT: New Notarization, Clearing the cache(changed)**********');
-          clearCachedApis();
-          clearCachedBlocks();
+          chainView.breakView();
       });
       guardSubscription(notarizationEvent, "notarizationEvent");
     }
 
-    if (blockEvent === undefined) {
+    if (headPollingEnabled()) {
+      if (headPollTimer === null) scheduleHeadPoll();
+    } else if (blockEvent === undefined) {
       blockEvent = web3.eth.subscribe('newBlockHeaders', (error, blockHeader) => {
         if (error) {
           console.error("blockEvent error:", error);
         } else if (!isValidBlockHeader(blockHeader)) {
           log("blockEvent: ignored malformed block header");
         } else {
-          try {
-                    if (lastblockhash && typeof blockHeader.parentHash === 'string' && blockHeader.number === lastblocknumber + 1 &&
-                            blockHeader.parentHash.toLowerCase() !== lastblockhash.toLowerCase()) {
-                        clearCachedBlocks();
-                        clearCachedApis();
-                    }
-          lastblocknumber = blockHeader.number;
-          lasttimestamp = blockHeader.timestamp;
-                    lastblockhash = blockHeader.hash;
-          log("New block received", blockHeader.number);
-          } catch (callbackError) {
+          providerAliveAt = Date.now();
+          chainView.observeHead(blockHeader).catch((callbackError) => {
             log("blockEvent: header handling failed: " + errorMessage(callbackError));
-          }
+          });
         }
       });
       guardSubscription(blockEvent, "blockEvent");
     }
+}
+
+function headPollingEnabled() {
+    return settings?.pollhead == "true" || process.env.BRIDGEKEEPER_POLL_HEAD === '1';
+}
+
+function scheduleHeadPoll() {
+    const delay = nextHeadPollDelay(Date.now(), lasttimestamp == null ? null : Number(lasttimestamp) * 1000);
+    const timer = setTimeout(async () => {
+        try {
+            await pollHead();
+        } catch (error) {
+            log("head poll failed: " + errorMessage(error));
+        }
+        if (headPollTimer === timer) scheduleHeadPoll();
+    }, delay);
+    timer.unref();
+    headPollTimer = timer;
+}
+
+async function pollHead() {
+    const socket = provider;
+    const block = await timeoutCheck(web3.eth.getBlock('latest'), BLOCK_READ_TIMEOUT_MS);
+    if (socket !== provider) return;
+    providerAliveAt = Date.now();
+    if (isValidBlockHeader(block)) await chainView.observeHead(block);
+}
+
+function clearApiResults() {
+    exportResults.clear();
+    return clearCachedApis();
 }
 
 function amountFromValue(incoming) {
@@ -1370,7 +1471,7 @@ async function restoreProviderSocket() {
       log("Attempting to restore web3 provider...");
       let online = await setupConf();
       if (online) {
-        await Promise.all([clearCachedApis(), clearCachedBlocks()]);
+        await chainView.breakView();
         eventListener(settings.delegatorcontractaddress);
         log("web3 provider restored successfully");
       } else {
@@ -1397,11 +1498,14 @@ const timeoutCheck = (prom, time) => Promise.race([
 async function isProviderSocketOnline() {
   let online = false;
   
-  // First check if web3 exists
-  if (!web3) {
+  const activeSettings = settings;
+  if (!activeSettings || !web3) {
     log('web3 is not initialized');
     return false;
   }
+
+  const sinceAlive = Date.now() - providerAliveAt;
+  if (sinceAlive >= 0 && sinceAlive < PROVIDER_ALIVE_MS) return true;
   
   try {
     online = await timeoutCheck(web3.eth.net.isListening(), 5000);
@@ -1410,10 +1514,12 @@ async function isProviderSocketOnline() {
         log('web3 isListening check failed: ' + errorMessage(e, 'timeout'));
   }
   
+  if (activeSettings !== settings) return false;
   if (!online) {
     // attempt to restore/re-connect
     online = await restoreProviderSocket();
   }
+  if (online === true) providerAliveAt = Date.now();
   
   return online === true;
 }
@@ -1592,16 +1698,11 @@ exports.getExports = async(input) => {
     heightstart = heightstart == 1 ? 0 : heightstart;
 
     try {
-        const [lastCTransferArray, lastGetExport, cachedBlockHash, canonicalBlock] = await Promise.all([
-            getCachedApi('lastgetExports'),
-            getCachedApi('lastgetExportResult'),
-            getCachedApi('lastgetExportsBlockHash'),
-            web3.eth.getBlock(heightend)
-        ]);
+        const canonicalHash = await chainView.blockHash(heightend);
+        const storedExports = exportResults.get(srtInput);
 
-        if (lastCTransferArray == srtInput && lastGetExport && cachedBlockHash && canonicalBlock?.hash &&
-            cachedBlockHash.toLowerCase() === canonicalBlock.hash.toLowerCase()) {
-            return { "result": JSON.parse(lastGetExport) };
+        if (storedExports && storedExports.blockHash === canonicalHash) {
+            return { "result": JSON.parse(storedExports.output) };
         }
 
         //input chainname should always be VETH
@@ -1650,11 +1751,9 @@ exports.getExports = async(input) => {
         //     console.log(JSON.stringify(output, null, 2));
         // }
 
-        await Promise.all([
-            setCachedApi(input, 'lastgetExports'),
-            setCachedApi(output, 'lastgetExportResult'),
-            setCachedApi(canonicalBlock.hash, 'lastgetExportsBlockHash')
-        ]);
+        exportResults.delete(srtInput);
+        exportResults.set(srtInput, { blockHash: canonicalHash, output: JSON.stringify(output) });
+        if (exportResults.size > MAX_EXPORT_RESULTS) exportResults.delete(exportResults.keys().next().value);
         return { "result": output };
 
     } catch (error) {
@@ -1859,20 +1958,32 @@ function cachedProofRootMatchesBlock(cachedProofRoot, block) {
         normalizeProofRootPower(cachedProofRoot.power) !== undefined;
 }
 
-async function getProofRoot(height = "latest") {
-    let block;
-    let latestproofroot = {};
-    let cachedBlock = await getCachedBlock(`${height}`);
-    if (cachedBlock) {
-        const isOnline = await isProviderSocketOnline();
-        if (isOnline !== true) {
-            throw new Error("[getProofRoot] web3 provider is not connected");
-        }
-        block = await web3.eth.getBlock(height);
-        if (!cachedProofRootMatchesBlock(JSON.parse(cachedBlock), block)) {
-            cachedBlock = null;
-        }
+async function trackedProofRoot(height, label) {
+    const observed = chainView.seen();
+    const current = chainView.current(height);
+    if (current?.proofRoot) {
+        return { observed, cachedBlock: current.proofRoot };
     }
+    const known = chainView.tracked(height);
+    if (!known?.proofRoot) {
+        return { observed, cachedBlock: null };
+    }
+    const isOnline = await isProviderSocketOnline();
+    if (isOnline !== true) {
+        throw new Error(`[${label}] web3 provider is not connected`);
+    }
+    const block = await web3.eth.getBlock(height);
+    if (!cachedProofRootMatchesBlock(JSON.parse(known.proofRoot), block)) {
+        chainView.forget(height);
+        return { observed, cachedBlock: null, block };
+    }
+    chainView.track(height, observed, block, known.proofRoot);
+    return { observed, cachedBlock: known.proofRoot, block };
+}
+
+async function getProofRoot(height = "latest") {
+    let latestproofroot = {};
+    let { observed, cachedBlock, block } = await trackedProofRoot(height, "getProofRoot");
     if (!cachedBlock)
     {
         let isOnline = await isProviderSocketOnline();
@@ -1928,7 +2039,7 @@ async function getProofRoot(height = "latest") {
         latestproofroot.blockhash = util.removeHexLeader(block.hash).reversebytes();
         latestproofroot.power = getBlockProofRootPower(block);
 
-        await setCachedBlock( latestproofroot, `${height}` )
+        chainView.track(height, observed, block, JSON.stringify(latestproofroot));
 
     }
     else
@@ -1948,21 +2059,10 @@ async function getProofRoot(height = "latest") {
 // at a future date, after the check3 condition is passed, it could be reasonable to not check anything besides check3,
 // which would enable significant cleanup
 async function checkProofRoot({height, stateroot, blockhash, power, gasprice, version, type, systemid}) {
-    let block;
     let latestproofroot = {};
     let gasToCheckInSats = BigInt(util.convertToInt64(gasprice || "0"));
     
-    let cachedBlock = await getCachedBlock(`${height}`);
-    if (cachedBlock) {
-        const isOnline = await isProviderSocketOnline();
-        if (isOnline !== true) {
-            throw new Error("[checkProofRoot] web3 provider is not connected");
-        }
-        block = await web3.eth.getBlock(height);
-        if (!cachedProofRootMatchesBlock(JSON.parse(cachedBlock), block)) {
-            cachedBlock = null;
-        }
-    }
+    let { observed, cachedBlock, block } = await trackedProofRoot(height, "checkProofRoot");
     let gasPriceInSATS = BigInt(0);
     let checkPassed = false;
     
@@ -2053,7 +2153,11 @@ async function checkProofRoot({height, stateroot, blockhash, power, gasprice, ve
     }
     else if (check4 || check3)
     {
-        checkPassed = (util.uint64ToVerusFloat(gasToCheckInSats) == latestproofroot.gasprice);
+        const acceptedGas = constants.ACCEPTED_PROOF_ROOT_GAS_SATS;
+        const heightKey = `${height}`;
+        checkPassed = (util.uint64ToVerusFloat(gasToCheckInSats) == latestproofroot.gasprice) ||
+                      (InteractorConfig.ticker === "VRSC" && Object.prototype.hasOwnProperty.call(acceptedGas, heightKey) &&
+                       BigInt(acceptedGas[heightKey]) === gasToCheckInSats);
     }
     else if (check2)
     {
@@ -2067,7 +2171,7 @@ async function checkProofRoot({height, stateroot, blockhash, power, gasprice, ve
     
     if (!cachedBlock)
     {
-        await setCachedBlock( latestproofroot, `${height}` )        
+        chainView.track(height, observed, block, JSON.stringify(latestproofroot));
     }
 
     if (InteractorConfig.debugnotarization) 
@@ -2464,11 +2568,11 @@ exports.approveOrRejectAcceptedImport = async(params) => {
         return { result: { error: true } };
     }
 
-    if (voteSpendBlocked()) {
+    if (!InteractorConfig.embedded && voteSpendBlocked()) {
         log("************** approveOrRejectAcceptedImport: -forcependingimport set without -forceapproveorreject, not spending ********************");
         return { result: { error: true, message: "Vote blocked: -forcependingimport without -forceapproveorreject" } };
     }
- 
+
     try {
         const normalized = normalizeBytes32(params && params[0]);
         if (!normalized) {
@@ -2884,7 +2988,7 @@ exports.getLastImportFrom = async() => {
 
             lastconfirmedutxo = { txid: util.removeHexLeader(txid), voutnum: n }
 
-            await resolveAndCacheNotaryContext();
+            await resolveAndCacheNotaryContext(NOTARY_CONTEXT_MAX_AGE_MS);
             pendingimports = await getPendingImportsForDaemon();
 
             lastImportFrom = { "result": { lastimport, lastconfirmednotarization, lastconfirmedutxo, pendingimports } }
@@ -2949,13 +3053,7 @@ exports.revokeidentity = async() => {
 
 exports.stop = async() => {
     console.log("Stopping bridgekeeper via RPC...");
-    await disconnectProviderSocket();
-
-    setTimeout(() => {
-        console.log("Shutting down bridgekeeper server...");
-        process.exit(0);
-    }, 500);
-
+    await exports.end();
     return { "result": `Bridgekeeper server stopping` };
 }
 

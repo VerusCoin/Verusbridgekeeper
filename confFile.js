@@ -2,41 +2,57 @@ const settings = require('./setup');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { randomUUID } = require('crypto');
 var ini = require('ini');
 const CONSTANTS = require('./constants');
 
 const CONFIG_DIRECTORY_MODE = 0o700;
 const CONFIG_FILE_MODE = 0o600;
 
+const restrictMode = (target, mode) => {
+    if (os.platform() === 'win32') return;
+    try {
+        fs.chmodSync(target, mode);
+    } catch (error) {
+        if (!['ENOTSUP', 'ENOSYS', 'EOPNOTSUPP'].includes(error.code)) throw error;
+    }
+};
+
 const ensureConfigDirectory = (confPath) => {
     fs.mkdirSync(confPath, { recursive: true, mode: CONFIG_DIRECTORY_MODE });
-    if (os.platform() !== 'win32') {
-        fs.chmodSync(confPath, CONFIG_DIRECTORY_MODE);
-    }
+    restrictMode(confPath, CONFIG_DIRECTORY_MODE);
 };
 
 const restrictConfigFile = (fullPath) => {
-    if (os.platform() !== 'win32' && fs.existsSync(fullPath)) {
-        fs.chmodSync(fullPath, CONFIG_FILE_MODE);
+    if (fs.existsSync(fullPath)) {
+        restrictMode(fullPath, CONFIG_FILE_MODE);
     }
 };
 
-const writeConfigFile = (fullPath, config) => {
+const writeConfigFile = (fullPath, updates, existing = '') => {
     ensureConfigDirectory(path.dirname(fullPath));
-    const content = Object.entries(config)
-        .map(([key, value]) => `${key}=${value}`)
-        .join('\n') + '\n';
-
-    if (os.platform() === 'win32') {
-        fs.writeFileSync(fullPath, content, { encoding: 'utf8', mode: CONFIG_FILE_MODE });
-        return;
+    const remaining = new Set(Object.keys(updates));
+    for (const [key, value] of Object.entries(updates)) {
+        if (!key || /[=\r\n]/.test(key) || /[\r\n]/.test(value)) {
+            throw new Error('Each veth.conf setting must fit on one line');
+        }
     }
-
-    const temporaryPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+    // Keep unrelated settings verbatim, including secrets with INI comment characters.
+    const separator = existing.includes('\r\n') ? '\r\n' : '\n';
+    const lines = existing ? existing.replace(/\r?\n$/, '').split(/\r?\n/).map(line => {
+        const equals = line.indexOf('=');
+        const key = equals < 0 ? '' : line.slice(0, equals).trim();
+        if (!Object.hasOwn(updates, key)) return line;
+        remaining.delete(key);
+        return `${key}=${updates[key]}`;
+    }) : [];
+    for (const key of remaining) lines.push(`${key}=${updates[key]}`);
+    const content = lines.join(separator) + separator;
+    const temporaryPath = `${fullPath}.${randomUUID()}.tmp`;
     try {
         fs.writeFileSync(temporaryPath, content, { encoding: 'utf8', mode: CONFIG_FILE_MODE, flag: 'wx' });
+        restrictMode(temporaryPath, CONFIG_FILE_MODE);
         fs.renameSync(temporaryPath, fullPath);
-        fs.chmodSync(fullPath, CONFIG_FILE_MODE);
     } finally {
         if (fs.existsSync(temporaryPath)) {
             fs.unlinkSync(temporaryPath);
@@ -128,22 +144,20 @@ const loadConfFile = (chainName) => {
     ensureConfigDirectory(confPath);
     restrictConfigFile(fullPath);
 
-    let _data = {};
+    let _data = '';
     try {
         _data = fs.readFileSync(fullPath, 'utf8');
     } catch (error) {
-        if (error.code != 'ENOENT') {
-            console.log("Error reading file at: ", confPath + "\nError: " + error.message);
-        }
+        if (error.code !== 'ENOENT') throw error;
     }
 
-    if (_data.length && fs.existsSync(fullPath)) {
+    if (_data.length) {
         let _match;
 
         console.log("(veth.conf) file found at: ", confPath);
         for (const [key, value] of Object.entries(Config)) {
 
-            if (_match = _data.match(new RegExp(`^${key}=\\n*(.*)`, 'm'))) {
+            if (_match = _data.match(new RegExp(`^${key}=(.*)`, 'm'))) {
 
                 if (_match[1] == "empty") {
                     console.log("Empty veth.conf file value: ", `${key}:"empty" `);
@@ -156,13 +170,7 @@ const loadConfFile = (chainName) => {
     } else {
         writeConfigFile(fullPath, settings.RPCDefault[chaintc]);
 
-        let tempvalues = fs.readFileSync(fullPath, 'utf8');
         console.log("Quitting....\n\nPlease check veth.conf file located at: ", path.normalize(fullPath));
-        const defaultValues = ini.parse(tempvalues, 'utf-8');
-        // don't echo the generated credentials to the console/logs
-        if (defaultValues.rpcpassword) defaultValues.rpcpassword = "<generated, see veth.conf>";
-        console.log("Default Values:\n", defaultValues)
-
     }
     return rpcconf;
 }
@@ -186,8 +194,8 @@ const set_conf = (key, infuraLink, ethContract, chainName)=> {
     ensureConfigDirectory(confPath);
     restrictConfigFile(fullPath);
 
-    let confKeys = { ...settings.RPCDefault[chaintc] };
-    let _data = {};
+    const confKeys = {};
+    let _data = '';
 
     if (key) {
         confKeys.privatekey = key;
@@ -209,22 +217,8 @@ const set_conf = (key, infuraLink, ethContract, chainName)=> {
         }
     }
 
-    if (_data.length && fs.existsSync(fullPath)) {
-
-        var config = ini.parse(_data)
-
-        if (key) {
-            config.privatekey = key;
-        }
-    
-        if (infuraLink) {
-            config.ethnode = infuraLink;
-        }
-    
-        if (ethContract) {
-            config.delegatorcontractaddress = ethContract;
-        }
-        writeConfigFile(fullPath, config);
+    if (_data.length) {
+        writeConfigFile(fullPath, confKeys, _data);
         return "Conf file updated";
     }
     else {
@@ -233,7 +227,7 @@ const set_conf = (key, infuraLink, ethContract, chainName)=> {
         } else if (infuraLink.slice(0,4) === "http") {
             throw new Error("Please use the wws:// protocol for the Eth node");
         }
-        writeConfigFile(fullPath, confKeys);
+        writeConfigFile(fullPath, { ...settings.RPCDefault[chaintc], ...confKeys });
         return "Conf file created";
     }
 };
@@ -253,13 +247,8 @@ const set_conf_values = (chainName, updates) => {
         }
     }
 
-    let config = _data.length ? ini.parse(_data) : {};
-    for (const [key, value] of Object.entries(updates || {})) {
-        config[key] = value;
-    }
-
     // the file holds the private key: write it owner-only and atomically, as set_conf does
-    writeConfigFile(fullPath, config);
+    writeConfigFile(fullPath, updates || {}, _data);
 };
 
 exports.set_conf = set_conf;
