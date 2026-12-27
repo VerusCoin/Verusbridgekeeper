@@ -130,6 +130,11 @@ module.exports = Object.freeze({
     BRIDGE2_RELAUNCH_GAS_MULTIPLIER_NUMERATOR: 360,
     BRIDGE2_RELAUNCH_GAS_MULTIPLIER_DENOMINATOR: 100,
     BRIDGE2_RELAUNCH_MIN_GAS_SATS: 100000000, // 1.00000000 gwei floor, same as fork 3 (see gas_usage.md)
+
+    // Two proof roots in notarizations waiting on VRSC carry a gas price from an earlier relaunch factor. Each is accepted
+    // with exactly that gas price, in satoshis. No other height and no other gas price at these heights is affected.
+    ACCEPTED_PROOF_ROOT_GAS_SATS: { "26550115": "746773051", "26689435": "1115905338" },
+
     ETH_NOTARIZATION_DEFAULT_VERSION: 1,
     ETH_NOTARIZATION_DEFAULT_TYPE: 2,
     TESTNET_ETH_CONTRACT_START_HEIGHT: 0,

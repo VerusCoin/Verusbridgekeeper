@@ -51,6 +51,11 @@ never above 16777216 (the per-transaction cap) or the latest block's gas limit l
 ```ini
 submitimportmaxgas=16000000
 ```
+To read new blocks with a timed block fetch in place of the new block subscription, add the line below. Some providers
+charge more for subscription messages than for requests.
+```ini
+pollhead=true
+```
 
 
 ### Running the bridgekeeper on the console:
