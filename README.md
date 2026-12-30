@@ -6,9 +6,9 @@ To install Verus Bridgekeeper  complete the following steps:
 
 ## Installing NVM, node, yarn & pm2
 ```shell
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.5/install.sh | bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash
 # you may need to log out and log back in or source your shell profile at this step
-nvm install 18
+nvm install 24   # Node 20 or newer is required, 24 LTS is recommended
 npm install -g pm2 yarn
 ```
 ## Installing the Bridgekeeper
